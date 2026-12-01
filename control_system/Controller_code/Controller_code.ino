@@ -1,211 +1,61 @@
 
+#include <Arduino.h>
 #include <Wire.h>
-#include <Adafruit_AS5600.h>
 #include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
 #include "Encoder.h"
 
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #include <BLE2902.h>
-#include "driver/twai.h"
 
 // USER SETTINGS
 
-// Communication protocol toggle
-enum CommMode {
-    COMM_SERIAL = 0,
-    COMM_CAN = 1
-};
-CommMode CommProtocol = COMM_SERIAL;
-// Motor CAN & Serial Settings
-const uint8_t MOTOR_CAN_ID = 1;       // Default CubeMars motor CAN ID 
-const gpio_num_t CAN_TX_PIN = GPIO_NUM_4; // Connect to CAN Transceiver TXD (D2 on Nano ESP32 = GPIO 5, D4 = GPIO 7, etc)
-const gpio_num_t CAN_RX_PIN = GPIO_NUM_5; // Connect to CAN Transceiver RXD
-#define MotorSerial Serial1           // Nano ESP32 Hardware Serial1 (TX1 / RX1 pins)
+// MOTOR UART
+const int MOTOR_RX = D0;
+const int MOTOR_TX = D1;
+const uint32_t MOTOR_BAUD = 921600;
 
-// Operating modes
-const int STEP_MODE = 0;
-const int TRAJECTORY_MODE = 1;
+const uint8_t GET_VALUES = 0x04;
+const uint8_t SET_DUTY = 0x05;
 
-int Mode = TRAJECTORY_MODE;
+const float MAX_DUTY = 0.10f;
+const int STOP_REPEATS = 3;
 
-// Step input reference (radians)
-float Reference_Input = 0.261799;  // 15 degrees
+// PID CONTROLLER
+const uint32_t PERIOD_US = 14700UL;
+const float Ts = PERIOD_US / 1000000.0f;
 
-// PID settings
-const float ERROR_DEADBAND = 0.0872665;
-float Kp = 354.1268;
-float Ki = 0.0;
-float Kd = 10.6569;
-float N = 100.0;
+const float Kp = 42.5754f;
+const float Ki = 50.9815f;
+const float Kd = 1.5387f;
+const float N = 100.0f;
 
-// Motor voltage
-float V_in = 24.0;
+const float V_IN = 24.0f;
+const float MAX_OUTPUT_VOLTAGE = V_IN * MAX_DUTY;
 
-// Controller timing
-unsigned int Period = 1700;
-float Time = 5.0;
+// ELBOW LIMITS (radians)
+const float MIN_ELBOW_ANGLE = 0.0f;
+const float MAX_ELBOW_ANGLE = 2.44346f;
 
-// Elbow joint limits (radians)
-const float MAX_ELBOW_ANGLE = 2.44346;
-const float MIN_ELBOW_ANGLE = 0.0;
+// MOTOR SAFETY
+const float MAX_MOTOR_CURRENT_A = 3.0f;
 
-// SAFETY INPUTS
+const unsigned long MOTOR_FEEDBACK_PERIOD_MS = 20;
+const unsigned long MOTOR_FEEDBACK_TIMEOUT_MS = 100;
+
+const unsigned long REFERENCE_TIMEOUT_MS = 250;
+
+const unsigned long FEEDBACK_IDLE_MS = 100;
+
+// EMERGENCY STOP
 const int ESTOP_PIN = 2;
-const int START_PIN = 3;
+const int ESTOP_ACTIVE_LEVEL = HIGH;
 
-// GLOBAL VARIABLES
-
-const float pi = 3.141593;
-
-float Motor_Duty = 0.0;
-
-// Controller state
-volatile bool Go = false;
-volatile bool Stop = false;
-volatile bool StartRequested = false;
-
-// Timer state
-volatile uint32_t Timer_Ticks = 0;
-
-hw_timer_t *ControlTimer = NULL;
-
-// Controller status
-bool ControllerRunning = false;
-
-// Reference and encoder angles (radians)
-float Reference_Angle = 0.0;
-float Encoder_elbow_angle = 0.0;
-
-
-// CUBEMARS SERIAL CRC16 TABLE
-const unsigned short crc16_tab[] = {
-    0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50a5, 0x60c6, 0x70e7, 0x8108, 0x9129, 0xa14a, 0xb16b, 0xc18c, 0xd1ad, 0xe1ce, 0xf1ef,
-    0x1231, 0x0210, 0x3273, 0x2252, 0x52b5, 0x4294, 0x72f7, 0x62d6, 0x9339, 0x8318, 0xb37b, 0xa35a, 0xd3bd, 0xc39c, 0xf3ff, 0xe3de,
-    0x2462, 0x3443, 0x0420, 0x1401, 0x64e6, 0x74c7, 0x44a4, 0x5485, 0xa56a, 0xb54b, 0x8528, 0x9509, 0xe5ee, 0xf5cf, 0xc5ac, 0xd58d,
-    0x3653, 0x2672, 0x1611, 0x0630, 0x76d7, 0x66f6, 0x5695, 0x46b4, 0xb75b, 0xa77a, 0x9719, 0x8738, 0xf7df, 0xe7fe, 0xd79d, 0xc7bc,
-    0x48c4, 0x58e5, 0x6886, 0x78a7, 0x0840, 0x1861, 0x2802, 0x3823, 0xc9cc, 0xd9ed, 0xe98e, 0xf9af, 0x8948, 0x9969, 0xa90a, 0xb92b,
-    0x5af5, 0x4ad4, 0x7ab7, 0x6a96, 0x1a71, 0x0a50, 0x3a33, 0x2a12, 0xdbfd, 0xcbdc, 0xfbbf, 0xeb9e, 0x9b79, 0x8b58, 0xbb3b, 0xab1a,
-    0x6ca6, 0x7c87, 0x4ce4, 0x5cc5, 0x2c22, 0x3c03, 0x0c60, 0x1c41, 0xedae, 0xfd8f, 0xcdec, 0xddcd, 0xad2a, 0xbd0b, 0x8d68, 0x9d49,
-    0x7e97, 0x6eb6, 0x5ed5, 0x4ef4, 0x3e13, 0x2e32, 0x1e51, 0x0e70, 0xff9f, 0xefbe, 0xdfdd, 0xcffc, 0xbf1b, 0xaf3a, 0x9f59, 0x8f78,
-    0x9188, 0x81a9, 0xb1ca, 0xa1eb, 0xd10c, 0xc12d, 0xf14e, 0xe16f, 0x1080, 0x00a1, 0x30c2, 0x20e3, 0x5004, 0x4025, 0x7046, 0x6067,
-    0x83b9, 0x9398, 0xa3fb, 0xb3da, 0xc33d, 0xd31c, 0xe37f, 0xf35e, 0x02b1, 0x1290, 0x22f3, 0x32d2, 0x4235, 0x5214, 0x6277, 0x7256,
-    0xb5ea, 0xa5cb, 0x95a8, 0x8589, 0xf56e, 0xe54f, 0xd52c, 0xc50d, 0x34e2, 0x24c3, 0x14a0, 0x0481, 0x7466, 0x6447, 0x5424, 0x4405,
-    0xa7db, 0xb7fa, 0x8799, 0x97b8, 0xe75f, 0xf77e, 0xc71d, 0xd73c, 0x26d3, 0x36f2, 0x0691, 0x16b0, 0x6657, 0x7676, 0x4615, 0x5634,
-    0xd94c, 0xc96d, 0xf90e, 0xe92f, 0x99c8, 0x89e9, 0xb98a, 0xa9ab, 0x5844, 0x4865, 0x7806, 0x6827, 0x18c0, 0x08e1, 0x3882, 0x28a3,
-    0xcb7d, 0xdb5c, 0xeb3f, 0xfb1e, 0x8bf9, 0x9bd8, 0xabbb, 0xbb9a, 0x4a75, 0x5a54, 0x6a37, 0x7a16, 0x0af1, 0x1ad0, 0x2ab3, 0x3a92,
-    0xfd2e, 0xed0f, 0xdd6c, 0xcd4d, 0xbdaa, 0xad8b, 0x9de8, 0x8dc9, 0x7c26, 0x6c07, 0x5c64, 0x4c45, 0x3ca2, 0x2c83, 0x1ce0, 0x0cc1,
-    0xef1f, 0xff3e, 0xcf5d, 0xdf7c, 0xaf9b, 0xbfba, 0x8fd9, 0x9ff8, 0x6e17, 0x7e36, 0x4e55, 0x5e74, 0x2e93, 0x3eb2, 0x0ed1, 0x1ef0
-};
-unsigned short calculate_crc16(unsigned char *buf, unsigned int len)
-{
-    unsigned int i;
-    unsigned short cksum = 0;
-    for (i = 0; i < len; i++)
-    {
-        cksum = crc16_tab[(((cksum >> 8) ^ *buf++) & 0xFF)] ^ (cksum << 8);
-    }
-    return cksum;
-}
-
-// MOTOR COMMUNICATION FUNCTIONS (SERIAL & CAN)
-void Initialize_Motor_Comm()
-{
-    if (CommProtocol == COMM_SERIAL)
-    {
-        MotorSerial.begin(115200);
-        Serial.println("Motor communication initialized: SERIAL (UART @ 115200 baud)");
-    }
-    else if (CommProtocol == COMM_CAN)
-    {
-        twai_general_config_t g_config = TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX_PIN, CAN_RX_PIN, TWAI_MODE_NORMAL);
-        twai_timing_config_t t_config = TWAI_TIMING_CONFIG_1MBITS(); // CubeMars default 1 Mbps
-        twai_filter_config_t f_config = TWAI_FILTER_CONFIG_ACCEPT_ALL();
-
-        if (twai_driver_install(&g_config, &t_config, &f_config) == ESP_OK && twai_start() == ESP_OK)
-        {
-            Serial.println("Motor communication initialized: CAN (TWAI @ 1 Mbps)");
-        }
-        else
-        {
-            Serial.println("Failed to initialize CAN (TWAI) driver!");
-            while (true)
-            {
-                delay(100);
-            }
-        }
-    }
-}
-
-void Send_Duty_Serial(float duty)
-{
-    int32_t duty_scaled = (int32_t)(duty * 100000.0f);
-
-    uint8_t payload[5];
-    payload[0] = 5; // COMM_SET_DUTY Command ID
-    payload[1] = (duty_scaled >> 24) & 0xFF;
-    payload[2] = (duty_scaled >> 16) & 0xFF;
-    payload[3] = (duty_scaled >> 8) & 0xFF;
-    payload[4] = duty_scaled & 0xFF;
-
-    unsigned short crc = calculate_crc16(payload, 5);
-
-    MotorSerial.write(0x02); // Header
-    MotorSerial.write(0x05); // Payload Length
-    for (int i = 0; i < 5; i++)
-    {
-        MotorSerial.write(payload[i]);
-    }
-    MotorSerial.write((crc >> 8) & 0xFF);
-    MotorSerial.write(crc & 0xFF);
-    MotorSerial.write(0x03); // Tail
-}
-
-void Send_Duty_CAN(float duty)
-{
-    // CubeMars Servo Duty Cycle Mode uses Extended 29-bit CAN ID:
-    // Packet ID = (Control_Mode_ID << 8) | Motor_ID, where Duty Cycle Mode ID = 0
-    int32_t duty_scaled = (int32_t)(duty * 100000.0f);
-
-    twai_message_t tx_msg;
-    tx_msg.identifier = (0UL << 8) | MOTOR_CAN_ID;
-    tx_msg.extd = 1; // Extended 29-bit frame required by CubeMars Servo protocol
-    tx_msg.rtr = 0;
-    tx_msg.data_length_code = 4;
-
-    tx_msg.data[0] = (duty_scaled >> 24) & 0xFF;
-    tx_msg.data[1] = (duty_scaled >> 16) & 0xFF;
-    tx_msg.data[2] = (duty_scaled >> 8) & 0xFF;
-    tx_msg.data[3] = duty_scaled & 0xFF;
-
-    twai_transmit(&tx_msg, pdMS_TO_TICKS(1));
-}
-
-void Move_Motor(float duty)
-{
-    // Clamp duty cycle between -0.95 (-95%) and 0.95 (+95%) for safety
-    float safe_duty = constrain(duty, -0.95f, 0.95f);
-
-    if (CommProtocol == COMM_SERIAL)
-    {
-        Send_Duty_Serial(safe_duty);
-    }
-    else if (CommProtocol == COMM_CAN)
-    {
-        Send_Duty_CAN(safe_duty);
-    }
-}
-
-void Stop_Motor()
-{
-    Motor_Duty = 0.0f;
-    Move_Motor(0.0f);
-}
-
-
-// BLE SETTINGS
-
+// BLE UUIDs
 #define SERVICE_UUID \
 "12345678-1234-1234-1234-1234567890AB"
 
@@ -215,50 +65,329 @@ void Stop_Motor()
 #define FEEDBACK_UUID \
 "12345678-1234-1234-1234-1234567890AD"
 
+#define PAUSE_UUID \
+"12345678-1234-1234-1234-1234567890AE"
+
+const float PI_F = 3.14159265f;
+
+// GLOBAL VARIABLES
+// BLE
 BLEServer *BLE_Server = NULL;
 
 BLECharacteristic *BLE_Reference_Characteristic = NULL;
 BLECharacteristic *BLE_Feedback_Characteristic = NULL;
+BLECharacteristic *BLE_Pause_Characteristic = NULL;
 
 volatile bool BLE_Connected = false;
 
 portMUX_TYPE ReferenceMux = portMUX_INITIALIZER_UNLOCKED;
+portMUX_TYPE PauseMux = portMUX_INITIALIZER_UNLOCKED;
 
-// Reference stream status
 volatile bool Has_Reference = false;
 
 unsigned long Last_Reference_Time = 0;
-const unsigned long REFERENCE_TIMEOUT_MS = 250;
 
+float Reference_Angle = 0.0f;
 
-// PID variables
-float CO[3] = {0.0, 0.0, 0.0};
-float E[3] = {0.0, 0.0, 0.0};
+volatile uint32_t ValidReferenceCount = 0;
+volatile uint32_t InvalidReferenceCount = 0;
 
-float C1 = 0.0;
-float C2 = 0.0;
+// PAUSE CONTROL
+volatile bool PauseCommandPending = false;
+volatile bool RequestedPauseState = false;
 
-float E0 = 0.0;
-float E1 = 0.0;
-float E2 = 0.0;
+bool UserPaused = false;
 
-// Timing variables
-float Ts = 0.0;
-float Freq = 0.0;
+// CONTROLLER
+bool ControllerRunning = false;
+bool FaultLatched = false;
 
-float t = 0.0;
-int Cnt = 0;
+volatile bool EmergencyStopTriggered = false;
 
+float Encoder_Angle = 0.0f;
+float Previous_Encoder_Angle = 0.0f;
 
-// ENCODER FUNCTIONS
+float Error = 0.0f;
+
+float P = 0.0f;
+float I = 0.0f;
+float D = 0.0f;
+
+float Integral = 0.0f;
+float FilterState = 0.0f;
+
+float PID_Voltage = 0.0f;
+float Limited_Voltage = 0.0f;
+
+float Raw_Duty = 0.0f;
+float Motor_Duty = 0.0f;
+
+float Elbow_Velocity = 0.0f;
+
+uint32_t NextControlTimeUs = 0;
+uint32_t ControlCount = 0;
+
+unsigned long LastLogTime = 0;
+unsigned long LastBLEFeedbackTime = 0;
+unsigned long LastMotorRequestTime = 0;
+
+float ElapsedTime = 0.0f;
+
+// ENCODER UNWRAPPING
+float Encoder_Last_Raw = 0.0f;
+float Encoder_Unwrapped = 0.0f;
+
+bool Encoder_Initialized = false;
+
+// MOTOR FEEDBACK
+uint8_t rxBuffer[128];
+size_t rxCount = 0;
+
+bool Motor_Feedback_Seen = false;
+
+unsigned long LastMotorFeedbackTime = 0;
+
+float Motor_Current_A = 0.0f;
+float Input_Current_A = 0.0f;
+
+float Motor_Temperature = 0.0f;
+float FET_Temperature = 0.0f;
+
+float Motor_Feedback_Duty = 0.0f;
+float Motor_Input_Voltage = 0.0f;
+
+int32_t Motor_ERPM = 0;
+
+uint8_t Motor_Fault = 0;
+
+// MOTOR UART COMMUNICATION
+
+uint16_t crc16(const uint8_t *data, size_t length)
+{
+    uint16_t crc = 0;
+
+    for (size_t i = 0; i < length; i++)
+    {
+        crc ^= (uint16_t)data[i] << 8;
+
+        for (int bit = 0; bit < 8; bit++)
+        {
+            crc = (crc & 0x8000)
+                ? (crc << 1) ^ 0x1021
+                : (crc << 1);
+        }
+    }
+
+    return crc;
+}
+
+void sendPacket(const uint8_t *payload, uint8_t length)
+{
+    uint16_t crc = crc16(payload, length);
+
+    Serial1.write((uint8_t)0x02);
+    Serial1.write(length);
+    Serial1.write(payload, length);
+    Serial1.write((uint8_t)(crc >> 8));
+    Serial1.write((uint8_t)(crc & 0xFF));
+    Serial1.write((uint8_t)0x03);
+}
+
+void sendInt32Cmd(uint8_t cmd, int32_t value)
+{
+    uint32_t raw = (uint32_t)value;
+
+    uint8_t payload[5] =
+    {
+        cmd,
+        (uint8_t)(raw >> 24),
+        (uint8_t)(raw >> 16),
+        (uint8_t)(raw >> 8),
+        (uint8_t)raw
+    };
+
+    sendPacket(payload, sizeof(payload));
+}
+
+void Request_Motor_Feedback()
+{
+    uint8_t payload[] = {GET_VALUES};
+
+    sendPacket(payload, sizeof(payload));
+}
+
+void Set_Motor_Duty(float duty)
+{
+    duty = constrain(duty, -MAX_DUTY, MAX_DUTY);
+
+    sendInt32Cmd(
+        SET_DUTY,
+        (int32_t)(duty * 100000.0f)
+    );
+}
+
+void Stop_Motor()
+{
+    Motor_Duty = 0.0f;
+
+    for (int i = 0; i < STOP_REPEATS; i++)
+    {
+        Set_Motor_Duty(0.0f);
+        delay(5);
+    }
+}
+
+int16_t rdI16(const uint8_t *p)
+{
+    return (int16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+int32_t rdI32(const uint8_t *p)
+{
+    return (int32_t)(
+        ((uint32_t)p[0] << 24) |
+        ((uint32_t)p[1] << 16) |
+        ((uint32_t)p[2] << 8) |
+        (uint32_t)p[3]
+    );
+}
+
+void Decode_Motor_Feedback(const uint8_t *p, uint8_t len)
+{
+    if (len < 54)
+    {
+        return;
+    }
+
+    FET_Temperature = rdI16(p + 1) / 10.0f;
+    Motor_Temperature = rdI16(p + 3) / 10.0f;
+
+    Motor_Current_A = rdI32(p + 5) / 100.0f;
+    Input_Current_A = rdI32(p + 9) / 100.0f;
+
+    Motor_Feedback_Duty = rdI16(p + 21) / 1000.0f;
+    Motor_ERPM = rdI32(p + 23);
+
+    Motor_Input_Voltage = rdI16(p + 27) / 10.0f;
+
+    Motor_Fault = p[53];
+
+    if (!isfinite(Motor_Current_A) ||
+        !isfinite(Input_Current_A))
+    {
+        return;
+    }
+
+    Motor_Feedback_Seen = true;
+    LastMotorFeedbackTime = millis();
+}
+
+void readMotorResponse()
+{
+    while (Serial1.available() > 0)
+    {
+        uint8_t incoming = Serial1.read();
+
+        if (rxCount == 0 && incoming != 0x02)
+        {
+            continue;
+        }
+
+        if (rxCount >= sizeof(rxBuffer))
+        {
+            rxCount = 0;
+            continue;
+        }
+
+        rxBuffer[rxCount++] = incoming;
+
+        if (rxCount < 2)
+        {
+            continue;
+        }
+
+        size_t frameLength = (size_t)rxBuffer[1] + 5;
+
+        if (frameLength > sizeof(rxBuffer))
+        {
+            rxCount = 0;
+            continue;
+        }
+
+        if (rxCount == frameLength)
+        {
+            uint8_t payloadLength = rxBuffer[1];
+
+            uint16_t receivedCRC =
+                ((uint16_t)rxBuffer[2 + payloadLength] << 8) |
+                rxBuffer[3 + payloadLength];
+
+            uint16_t calculatedCRC =
+                crc16(&rxBuffer[2], payloadLength);
+
+            bool valid =
+                rxBuffer[frameLength - 1] == 0x03 &&
+                receivedCRC == calculatedCRC;
+
+            if (valid && payloadLength >= 1)
+            {
+                if (rxBuffer[2] == GET_VALUES)
+                {
+                    Decode_Motor_Feedback(
+                        &rxBuffer[2],
+                        payloadLength
+                    );
+                }
+            }
+
+            rxCount = 0;
+        }
+    }
+}
+
+bool Motor_Feedback_Fresh()
+{
+    return Motor_Feedback_Seen &&
+           millis() - LastMotorFeedbackTime <=
+           MOTOR_FEEDBACK_TIMEOUT_MS;
+}
+
+// ENCODER
 
 float Read_Encoder()
 {
-    return (float)getSensorAngle();
+    float rawAngle = (float)getSensorAngle();
+
+    if (!isfinite(rawAngle))
+    {
+        return rawAngle;
+    }
+
+    if (!Encoder_Initialized)
+    {
+        Encoder_Last_Raw = rawAngle;
+        Encoder_Unwrapped = rawAngle;
+
+        Encoder_Initialized = true;
+
+        return Encoder_Unwrapped;
+    }
+
+    float deltaAngle = rawAngle - Encoder_Last_Raw;
+
+    deltaAngle = atan2f(
+        sinf(deltaAngle),
+        cosf(deltaAngle)
+    );
+
+    Encoder_Unwrapped += deltaAngle;
+
+    Encoder_Last_Raw = rawAngle;
+
+    return Encoder_Unwrapped;
 }
 
-
-// BLE REFERENCE CALLBACKS
+// BLE REFERENCE COMMUNICATION
 
 class ReferenceCallbacks : public BLECharacteristicCallbacks
 {
@@ -266,39 +395,77 @@ class ReferenceCallbacks : public BLECharacteristicCallbacks
     {
         std::string received = pCharacteristic->getValue();
 
-        String receivedValue = String(received.c_str());
-
-        receivedValue.trim();
-
-        if (receivedValue.length() == 0)
+        if (received.empty())
         {
             return;
         }
 
-        const char *input = receivedValue.c_str();
+        const char *input = received.c_str();
+
         char *endPtr;
 
         float newReference = strtof(input, &endPtr);
 
-        if (endPtr != input &&
-            *endPtr == '\0' &&
-            isfinite(newReference) &&
-            newReference >= MIN_ELBOW_ANGLE &&
-            newReference <= MAX_ELBOW_ANGLE)
+        while (*endPtr == ' ' ||
+               *endPtr == '\n' ||
+               *endPtr == '\r')
         {
-            portENTER_CRITICAL(&ReferenceMux);
-
-            Reference_Angle = newReference;
-            Last_Reference_Time = millis();
-            Has_Reference = true;
-
-            portEXIT_CRITICAL(&ReferenceMux);
+            endPtr++;
         }
+
+        if (endPtr == input ||
+            *endPtr != '\0' ||
+            !isfinite(newReference))
+        {
+            InvalidReferenceCount++;
+            return;
+        }
+
+        if (newReference < MIN_ELBOW_ANGLE ||
+            newReference > MAX_ELBOW_ANGLE)
+        {
+            InvalidReferenceCount++;
+            return;
+        }
+
+        portENTER_CRITICAL(&ReferenceMux);
+
+        Reference_Angle = newReference;
+        Last_Reference_Time = millis();
+        Has_Reference = true;
+        ValidReferenceCount++;
+
+        portEXIT_CRITICAL(&ReferenceMux);
     }
 };
 
+class PauseCallbacks : public BLECharacteristicCallbacks
+{
+    void onWrite(BLECharacteristic *pCharacteristic)
+    {
+        std::string received = pCharacteristic->getValue();
 
-// BLE SERVER CALLBACKS
+        if (received.empty())
+        {
+            return;
+        }
+
+        char command = received[0];
+
+        if (command != '0' && command != '1')
+        {
+            Serial.println("Invalid pause command.");
+            return;
+        }
+
+        portENTER_CRITICAL(&PauseMux);
+
+        RequestedPauseState = (command == '1');
+        PauseCommandPending = true;
+
+        portEXIT_CRITICAL(&PauseMux);
+    }
+};
 
 class ServerCallbacks : public BLEServerCallbacks
 {
@@ -306,21 +473,18 @@ class ServerCallbacks : public BLEServerCallbacks
     {
         BLE_Connected = true;
 
-        Serial.println("Python connected via BLE!");
+        Serial.println("App connected via BLE.");
     }
 
     void onDisconnect(BLEServer *pServer)
     {
         BLE_Connected = false;
 
-        Serial.println("Python disconnected!");
+        Serial.println("App disconnected from BLE.");
 
         BLEDevice::startAdvertising();
     }
 };
-
-
-// INITIALIZE BLE
 
 void Initialize_BLE()
 {
@@ -330,14 +494,11 @@ void Initialize_BLE()
 
     BLE_Server->setCallbacks(new ServerCallbacks());
 
-    BLEService *BLE_Service =
+    BLEService *service =
         BLE_Server->createService(SERVICE_UUID);
 
-
-    // Python -> ESP32: Reference angle
-
     BLE_Reference_Characteristic =
-        BLE_Service->createCharacteristic(
+        service->createCharacteristic(
             REFERENCE_UUID,
             BLECharacteristic::PROPERTY_WRITE |
             BLECharacteristic::PROPERTY_WRITE_NR
@@ -347,11 +508,8 @@ void Initialize_BLE()
         new ReferenceCallbacks()
     );
 
-
-    // ESP32 -> Python: Actual encoder angle
-
     BLE_Feedback_Characteristic =
-        BLE_Service->createCharacteristic(
+        service->createCharacteristic(
             FEEDBACK_UUID,
             BLECharacteristic::PROPERTY_NOTIFY
         );
@@ -360,24 +518,30 @@ void Initialize_BLE()
         new BLE2902()
     );
 
+    BLE_Pause_Characteristic =
+        service->createCharacteristic(
+            PAUSE_UUID,
+            BLECharacteristic::PROPERTY_WRITE |
+            BLECharacteristic::PROPERTY_WRITE_NR
+        );
 
-    BLE_Service->start();
+    BLE_Pause_Characteristic->setCallbacks(
+        new PauseCallbacks()
+    );
+
+    service->start();
 
     BLEAdvertising *advertising =
         BLEDevice::getAdvertising();
 
     advertising->addServiceUUID(SERVICE_UUID);
-
     advertising->setScanResponse(true);
 
     BLEDevice::startAdvertising();
 
-    Serial.println("BLE started.");
-    Serial.println("Device name: Exoskeleton_ESP32");
+    Serial.println("BLE initialized.");
+    Serial.println("Device: Exoskeleton_ESP32");
 }
-
-
-// GET REFERENCE STATUS
 
 bool Get_Reference_Status(
     float &reference,
@@ -397,174 +561,485 @@ bool Get_Reference_Status(
     return hasReference;
 }
 
-
-// SEND ENCODER FEEDBACK TO PYTHON
-
-void Send_Encoder_Feedback(float feedbackAngle)
+void Clear_Reference()
 {
-    if (!BLE_Connected || BLE_Feedback_Characteristic == NULL)
+    portENTER_CRITICAL(&ReferenceMux);
+
+    Has_Reference = false;
+
+    portEXIT_CRITICAL(&ReferenceMux);
+}
+
+void Send_Encoder_Feedback(float angle)
+{
+    if (!BLE_Connected ||
+        BLE_Feedback_Characteristic == NULL)
     {
         return;
     }
 
-    // Send the measured elbow angle as a binary 32-bit float (radians).
     BLE_Feedback_Characteristic->setValue(
-        (uint8_t *)&feedbackAngle,
-        sizeof(feedbackAngle)
+        (uint8_t *)&angle,
+        sizeof(angle)
     );
 
     BLE_Feedback_Characteristic->notify();
 }
 
+// PID CONTROLLER
 
-// PID FUNCTIONS
+void Reset_PID()
+{
+    Error = 0.0f;
+
+    P = 0.0f;
+    I = 0.0f;
+    D = 0.0f;
+
+    Integral = 0.0f;
+    FilterState = 0.0f;
+
+    PID_Voltage = 0.0f;
+    Limited_Voltage = 0.0f;
+
+    Raw_Duty = 0.0f;
+    Motor_Duty = 0.0f;
+
+    Elbow_Velocity = 0.0f;
+
+    ControlCount = 0;
+    ElapsedTime = 0.0f;
+}
 
 void CLStep()
 {
-    float error = Reference_Angle - Encoder_elbow_angle;
-    // Serial.print("Reference: ");
-    // Serial.println(Reference_Angle);
-    // Serial.print("Encoder Angle: ");
-    // Serial.println(Encoder_elbow_angle);
+    Elbow_Velocity =
+        (Encoder_Angle - Previous_Encoder_Angle)
+        / Ts * 180.0f / PI_F;
 
-    if (fabs(error) <= ERROR_DEADBAND)
+    Error = Reference_Angle - Encoder_Angle;
+
+    P = Kp * Error;
+
+    D = (Kd * Error - FilterState) *
+        (N / (1.0f + N * Ts));
+
+    FilterState += Ts * D;
+
+    float candidateIntegral =
+        Integral + Ki * Error * Ts;
+
+    PID_Voltage = P + candidateIntegral + D;
+
+    Limited_Voltage = constrain(
+        PID_Voltage,
+        -MAX_OUTPUT_VOLTAGE,
+        MAX_OUTPUT_VOLTAGE
+    );
+
+    bool saturatingHigh =
+        (PID_Voltage > MAX_OUTPUT_VOLTAGE) &&
+        (Error > 0.0f);
+
+    bool saturatingLow =
+        (PID_Voltage < -MAX_OUTPUT_VOLTAGE) &&
+        (Error < 0.0f);
+
+    if (!saturatingHigh && !saturatingLow)
     {
-        Motor_Duty = 0.0;
-
-        CO[0] = 0.0;
-        CO[1] = 0.0;
-        CO[2] = 0.0;
-
-        E[0] = 0.0;
-        E[1] = 0.0;
-        E[2] = 0.0;
-
-        return;
+        Integral = candidateIntegral;
     }
 
-    E[0] = error;
+    I = Integral;
 
-    CO[0] = -C1 * CO[1] - C2 * CO[2]
-            + E0 * E[0] + E1 * E[1] + E2 * E[2];
+    Raw_Duty = Limited_Voltage / V_IN;
 
-    Motor_Duty = CO[0] / V_in;
+    Motor_Duty = constrain(
+        Raw_Duty,
+        -MAX_DUTY,
+        MAX_DUTY
+    );
 
-    CO[2] = CO[1];
-    CO[1] = CO[0];
+    Previous_Encoder_Angle = Encoder_Angle;
 
-    E[2] = E[1];
-    E[1] = E[0];
+    ControlCount++;
 }
-
 
 // CONTROLLER MANAGEMENT
 
-void Reset_Controller()
-{
-    CO[0] = 0.0;
-    CO[1] = 0.0;
-    CO[2] = 0.0;
-
-    E[0] = 0.0;
-    E[1] = 0.0;
-    E[2] = 0.0;
-
-    Motor_Duty = 0.0;
-
-    t = 0.0;
-    Cnt = 0;
-
-    noInterrupts();
-
-    Timer_Ticks = 0;
-
-    interrupts();
-}
-
-
-void Start_Controller()
-{
-    if (Stop || digitalRead(ESTOP_PIN) == HIGH)
-    {
-        return;
-    }
-
-    if (Mode == STEP_MODE)
-    {
-        if (!isfinite(Reference_Input) ||
-            Reference_Input < MIN_ELBOW_ANGLE ||
-            Reference_Input > MAX_ELBOW_ANGLE)
-        {
-            return;
-        }
-
-        Reference_Angle = Reference_Input;
-    }
-
-    else if (Mode == TRAJECTORY_MODE)
-    {
-        float reference;
-        unsigned long lastTime;
-
-        if (!Get_Reference_Status(reference, lastTime) ||
-            millis() - lastTime > REFERENCE_TIMEOUT_MS)
-        {
-            return;
-        }
-    }
-
-    else
-    {
-        return;
-    }
-
-    Reset_Controller();
-
-    timerWrite(ControlTimer, 0);
-
-    Go = true;
-
-    ControllerRunning = true;
-
-    timerStart(ControlTimer);
-
-    Serial.println("Controller started.");
-}
-
-
 void Stop_Controller()
 {
-    Go = false;
+    ControllerRunning = false;
 
-    timerStop(ControlTimer);
+    Stop_Motor();
+
+    Reset_PID();
+
+    Serial.println("Controller stopped.");
+}
+
+void Controller_Fault(const char *message)
+{
+    Serial.println();
+    Serial.print("FAULT: ");
+    Serial.println(message);
+
+    FaultLatched = true;
 
     ControllerRunning = false;
 
-    noInterrupts();
+    Stop_Motor();
 
-    Timer_Ticks = 0;
-
-    interrupts();
-
-    Motor_Duty = 0.0;
-
-    // Stop_Motor();
+    Reset_PID();
 }
 
-
-// INTERRUPTS
-
-void IRAM_ATTR Timer_ISR()
+void Apply_Pause_Command()
 {
-    Timer_Ticks++;
+    bool commandPending;
+    bool requestedPause;
+
+    portENTER_CRITICAL(&PauseMux);
+
+    commandPending = PauseCommandPending;
+    requestedPause = RequestedPauseState;
+
+    PauseCommandPending = false;
+
+    portEXIT_CRITICAL(&PauseMux);
+
+    if (!commandPending)
+    {
+        return;
+    }
+
+    if (requestedPause)
+    {
+        if (!UserPaused)
+        {
+            UserPaused = true;
+
+            ControllerRunning = false;
+
+            Stop_Motor();
+
+            Reset_PID();
+
+            Clear_Reference();
+
+            Serial.println();
+            Serial.println("Trajectory paused by user.");
+            Serial.println("Motor stopped. Waiting for resume.");
+        }
+    }
+    else
+    {
+        if (UserPaused)
+        {
+            UserPaused = false;
+
+            ControllerRunning = false;
+
+            Stop_Motor();
+
+            Reset_PID();
+
+            Clear_Reference();
+
+            Serial.println();
+            Serial.println("Trajectory resumed by user.");
+            Serial.println("Waiting for fresh reference.");
+        }
+    }
 }
 
-
-void IRAM_ATTR STOP()
+void Start_Controller()
 {
-    Stop = true;
+    if (FaultLatched)
+    {
+        Serial.println("Cannot start: fault is latched.");
+        return;
+    }
+
+    if (UserPaused)
+    {
+        return;
+    }
+
+    if (EmergencyStopTriggered ||
+        digitalRead(ESTOP_PIN) == ESTOP_ACTIVE_LEVEL)
+    {
+        Serial.println("Cannot start: emergency stop active.");
+        return;
+    }
+
+    if (!BLE_Connected)
+    {
+        Serial.println("Cannot start: BLE disconnected.");
+        return;
+    }
+
+    if (!Motor_Feedback_Fresh())
+    {
+        Serial.println("Cannot start: motor feedback unavailable.");
+        return;
+    }
+
+    float reference;
+    unsigned long lastTime;
+
+    if (!Get_Reference_Status(reference, lastTime) ||
+        millis() - lastTime > REFERENCE_TIMEOUT_MS)
+    {
+        Serial.println("Cannot start: no fresh reference.");
+        return;
+    }
+
+    Encoder_Angle = Read_Encoder();
+
+    if (!isfinite(Encoder_Angle))
+    {
+        Serial.println("Invalid encoder reading.");
+        return;
+    }
+
+    if (Encoder_Angle < MIN_ELBOW_ANGLE ||
+        Encoder_Angle > MAX_ELBOW_ANGLE)
+    {
+        Serial.println("Initial elbow position outside limits.");
+        return;
+    }
+
+    Reset_PID();
+
+    Previous_Encoder_Angle = Encoder_Angle;
+
+    NextControlTimeUs = micros() + PERIOD_US;
+
+    LastLogTime = millis();
+
+    ControllerRunning = true;
+
+    Serial.println();
+    Serial.println("Trajectory controller started.");
+
+    Serial.println(
+        "Time,Reference,Angle,Error,P,I,D,PID_Voltage,"
+        "Limited_Voltage,Duty,Motor_Current_A,Input_Current_A"
+    );
 }
 
+void Check_Motor_Safety()
+{
+    if (!ControllerRunning)
+    {
+        return;
+    }
+
+    if (!Motor_Feedback_Fresh())
+    {
+        Controller_Fault("MOTOR FEEDBACK LOST");
+        return;
+    }
+
+    if (fabsf(Motor_Current_A) >= MAX_MOTOR_CURRENT_A)
+    {
+        Controller_Fault("MOTOR OVERCURRENT");
+        return;
+    }
+
+    if (Motor_Fault != 0)
+    {
+        Controller_Fault("MOTOR CONTROLLER FAULT");
+        return;
+    }
+}
+
+// EMERGENCY STOP
+
+void IRAM_ATTR Emergency_Stop_ISR()
+{
+    EmergencyStopTriggered = true;
+}
+
+// SERIAL COMMANDS
+
+void Process_Serial()
+{
+    while (Serial.available() > 0)
+    {
+        String command = Serial.readStringUntil('\n');
+
+        command.trim();
+        command.toUpperCase();
+
+        if (command == "STOP")
+        {
+            UserPaused = true;
+
+            Stop_Controller();
+
+            Clear_Reference();
+
+            Serial.println("Controller manually paused.");
+        }
+        else if (command == "STATUS")
+        {
+            float statusReference;
+            unsigned long statusReferenceTime;
+            bool statusHasReference = Get_Reference_Status(
+                statusReference,
+                statusReferenceTime
+            );
+
+            Serial.println();
+            Serial.println("CONTROLLER STATUS");
+
+            Serial.print("Running: ");
+            Serial.println(ControllerRunning);
+
+            Serial.print("User paused: ");
+            Serial.println(UserPaused);
+
+            Serial.print("Fault latched: ");
+            Serial.println(FaultLatched);
+
+            Serial.print("BLE connected: ");
+            Serial.println(BLE_Connected);
+
+            Serial.print("Motor feedback fresh: ");
+            Serial.println(Motor_Feedback_Fresh());
+
+            Serial.print("Reference received: ");
+            Serial.println(statusHasReference);
+
+            Serial.print("Reference (deg): ");
+            Serial.println(statusReference * 180.0f / PI_F);
+
+            Serial.print("Reference age (ms): ");
+            Serial.println(
+                statusHasReference
+                    ? millis() - statusReferenceTime
+                    : 0
+            );
+
+            Serial.print("Valid reference count: ");
+            Serial.println(ValidReferenceCount);
+
+            Serial.print("Invalid reference count: ");
+            Serial.println(InvalidReferenceCount);
+
+            Serial.print("Encoder (deg): ");
+            Serial.println(Encoder_Angle * 180.0f / PI_F);
+
+            Serial.print("Motor current (A): ");
+            Serial.println(Motor_Current_A);
+
+            Serial.print("Motor fault: ");
+            Serial.println(Motor_Fault);
+
+            Serial.print("Duty: ");
+            Serial.println(Motor_Duty);
+        }
+        else if (command == "RESET")
+        {
+            if (ControllerRunning)
+            {
+                Serial.println("Stop controller before reset.");
+            }
+            else if (digitalRead(ESTOP_PIN) == ESTOP_ACTIVE_LEVEL)
+            {
+                Serial.println("Release emergency stop first.");
+            }
+            else
+            {
+                EmergencyStopTriggered = false;
+                FaultLatched = false;
+
+                UserPaused = false;
+
+                Clear_Reference();
+
+                Reset_PID();
+
+                Serial.println("Software fault reset.");
+                Serial.println("Waiting for a fresh reference.");
+            }
+        }
+        else if (command == "RESUME")
+        {
+            if (FaultLatched)
+            {
+                Serial.println("Cannot resume: reset fault first.");
+            }
+            else
+            {
+                UserPaused = false;
+
+                Clear_Reference();
+
+                Reset_PID();
+
+                Serial.println("Resume requested.");
+                Serial.println("Waiting for a fresh reference.");
+            }
+        }
+        else if (command == "HELP")
+        {
+            Serial.println("STOP   - Pause and stop controller");
+            Serial.println("RESUME - Resume after manual pause");
+            Serial.println("STATUS - Print controller status");
+            Serial.println("RESET  - Clear software fault");
+            Serial.println("HELP   - Display commands");
+        }
+    }
+}
+
+// DATA LOGGING
+
+void Log_Controller_Data()
+{
+    if (millis() - LastLogTime < 50)
+    {
+        return;
+    }
+
+    LastLogTime = millis();
+
+    Serial.print(ElapsedTime, 3);
+    Serial.print(",");
+
+    Serial.print(Reference_Angle * 180.0f / PI_F, 3);
+    Serial.print(",");
+
+    Serial.print(Encoder_Angle * 180.0f / PI_F, 3);
+    Serial.print(",");
+
+    Serial.print(Error * 180.0f / PI_F, 3);
+    Serial.print(",");
+
+    Serial.print(P, 5);
+    Serial.print(",");
+
+    Serial.print(I, 5);
+    Serial.print(",");
+
+    Serial.print(D, 5);
+    Serial.print(",");
+
+    Serial.print(PID_Voltage, 5);
+    Serial.print(",");
+
+    Serial.print(Limited_Voltage, 5);
+    Serial.print(",");
+
+    Serial.print(Motor_Duty, 5);
+    Serial.print(",");
+
+    Serial.print(Motor_Current_A, 3);
+    Serial.print(",");
+
+    Serial.println(Input_Current_A, 3);
+}
 
 // SETUP
 
@@ -572,267 +1047,295 @@ void setup()
 {
     Serial.begin(115200);
 
-    Initialize_Motor_Comm();
-    Initialize_BLE();
+    Serial1.begin(
+        MOTOR_BAUD,
+        SERIAL_8N1,
+        MOTOR_RX,
+        MOTOR_TX
+    );
 
-    // Initialize encoder
-    if (!initializeEncoder())
+    delay(1000);
+
+    Serial.println();
+    Serial.println("ELBOW TRAJECTORY CONTROLLER");
+
+    pinMode(ESTOP_PIN, INPUT_PULLDOWN);
+
+    attachInterrupt(
+        digitalPinToInterrupt(ESTOP_PIN),
+        Emergency_Stop_ISR,
+        RISING
+    );
+
+    Wire.begin();
+
+    initializeEncoder();
+
+    delay(100);
+
+    Encoder_Angle = Read_Encoder();
+
+    if (!isfinite(Encoder_Angle))
     {
         Serial.println("Encoder initialization failed!");
 
         while (true)
         {
-            delay(100);
+            delay(1000);
         }
     }
 
-    Encoder_elbow_angle = Read_Encoder();
-    Serial.print("Initial encoder reading (assumed radians): ");
-    Serial.println(Encoder_elbow_angle, 6);
+    Serial.print("Initial encoder angle (deg): ");
+    Serial.println(Encoder_Angle * 180.0f / PI_F, 3);
 
-    Ts = Period / 1000000.0;
+    Stop_Motor();
 
-    Freq = 1.0 / Ts;
+    Initialize_BLE();
 
-    C1 = 0.0;
-    C2 = 0.0;
+    LastMotorRequestTime = millis();
 
-    E0 = Kp + Kd * N;
+    Request_Motor_Feedback();
 
-    E1 = -Kp + Ki * Ts - 2.0 * Kd * N;
-
-    E2 = Kd * N;
-
-    // Initialize operating mode
-
-    if (Mode == STEP_MODE)
-    {
-        Reference_Angle = Reference_Input;
-
-        Serial.println("Operating mode: STEP INPUT");
-    }
-
-    else
-    {
-        Has_Reference = false;
-
-        Serial.println("Operating mode: REFERENCE TRAJECTORY");
-
-        Serial.println("Waiting for reference angles...");
-    }
-
-
-    // Initialize control timer
-
-    ControlTimer = timerBegin(0, 80, true);
-
-    timerAttachInterrupt(
-        ControlTimer,
-        &Timer_ISR,
-        true
-    );
-
-    timerAlarmWrite(
-        ControlTimer,
-        Period,
-        true
-    );
-
-    timerAlarmEnable(ControlTimer);
-
-    timerStop(ControlTimer);
-
-
-    Serial.println("Exoskeleton controller initialized.");
+    Serial.println();
+    Serial.println("Waiting for app connection and reference trajectory.");
 
     Serial.print("Sampling period: ");
-    Serial.print(Ts);
-    Serial.println(" seconds");
+    Serial.print(Ts * 1000.0f, 2);
+    Serial.println(" ms");
 
     Serial.print("Sampling frequency: ");
-    Serial.print(Freq);
+    Serial.print(1.0f / Ts, 2);
     Serial.println(" Hz");
 
-    Serial.println("BLE feedback: 50 Hz, independent of controller state");
-}
+    Serial.println("BLE feedback frequency: 50 Hz");
 
+    Serial.println("Commands: STOP, RESUME, STATUS, RESET, HELP");
+}
 
 // MAIN LOOP
 
 void loop()
 {
-    // SEND ENCODER FEEDBACK AT 50 Hz
-    static unsigned long Last_Feedback_Time = 0;
+    unsigned long now = millis();
 
-    if (BLE_Connected && millis() - Last_Feedback_Time >= 20)
+    // READ MOTOR FEEDBACK
+
+    readMotorResponse();
+
+    unsigned long feedbackPeriod =
+        ControllerRunning
+        ? MOTOR_FEEDBACK_PERIOD_MS
+        : FEEDBACK_IDLE_MS;
+
+    if (now - LastMotorRequestTime >= feedbackPeriod)
+    {
+        Request_Motor_Feedback();
+
+        LastMotorRequestTime = now;
+    }
+
+    // SERIAL COMMANDS
+
+    Process_Serial();
+
+    // APPLY APP PAUSE/RESUME COMMAND
+
+    Apply_Pause_Command();
+
+    // EMERGENCY STOP
+
+    if (EmergencyStopTriggered ||
+        digitalRead(ESTOP_PIN) == ESTOP_ACTIVE_LEVEL)
+    {
+        if (ControllerRunning)
+        {
+            Controller_Fault("EMERGENCY STOP ACTIVATED");
+        }
+        else
+        {
+            Stop_Motor();
+        }
+
+        return;
+    }
+
+    // BLE DISCONNECTION
+
+    if (ControllerRunning && !BLE_Connected)
+    {
+        Controller_Fault("BLE DISCONNECTED");
+        Clear_Reference();
+        return;
+    }
+
+    // SEND ACTUAL ENCODER ANGLE TO APP (50 Hz)
+
+    if (BLE_Connected &&
+        now - LastBLEFeedbackTime >= 20)
     {
         float measuredAngle = Read_Encoder();
 
         if (isfinite(measuredAngle))
         {
-            Encoder_elbow_angle = measuredAngle;
+            Encoder_Angle = measuredAngle;
+
             Send_Encoder_Feedback(measuredAngle);
         }
-        else
+        else if (ControllerRunning)
         {
-            Serial.println("Invalid encoder reading during BLE feedback!");
+            Controller_Fault("INVALID ENCODER READING");
+            return;
         }
 
-        Last_Feedback_Time = millis();
+        LastBLEFeedbackTime = now;
     }
+
+    // GET LATEST REFERENCE
 
     float reference;
-
     unsigned long lastReferenceTime;
 
-    bool hasReference =
-        Get_Reference_Status(reference, lastReferenceTime);
+    bool hasReference = Get_Reference_Status(
+        reference,
+        lastReferenceTime
+    );
 
+    unsigned long referenceCheckTime = millis();
 
-    // AUTOMATICALLY START STEP MODE
+    // PERIODIC STATUS OUTPUT
 
-    if (Mode == STEP_MODE && !ControllerRunning)
+    static unsigned long LastStatusPrint = 0;
+
+    if (now - LastStatusPrint >= 500)
     {
-        Start_Controller();
+        LastStatusPrint = now;
+
+//        Serial.print("BLE: ");
+//        Serial.print(BLE_Connected);
+//
+//        Serial.print(" | Paused: ");
+//        Serial.print(UserPaused);
+//
+//        Serial.print(" | Reference received: ");
+//        Serial.print(hasReference);
+//
+//        Serial.print(" | Reference age: ");
+//        Serial.print(
+//            hasReference
+//                ? referenceCheckTime - lastReferenceTime
+//                : 0
+//        );
+//
+//        Serial.print(" ms | Valid refs: ");
+//        Serial.print(ValidReferenceCount);
+//
+//        Serial.print(" | Invalid refs: ");
+//        Serial.print(InvalidReferenceCount);
+//
+//        Serial.print(" | Motor feedback fresh: ");
+//        Serial.print(Motor_Feedback_Fresh());
+//
+//        Serial.print(" | Motor current: ");
+//        Serial.print(Motor_Current_A);
+//
+//        Serial.print(" | Fault latched: ");
+//        Serial.println(FaultLatched);
     }
 
+    // DO NOT RUN WHILE USER HAS PAUSED
 
-    // AUTOMATICALLY START TRAJECTORY MODE
-
-    if (Mode == TRAJECTORY_MODE && !ControllerRunning)
+    if (UserPaused)
     {
-        if (hasReference &&
-            millis() - lastReferenceTime <= REFERENCE_TIMEOUT_MS)
+        return;
+    }
+
+    // AUTOMATICALLY START TRAJECTORY CONTROL
+
+    if (!ControllerRunning)
+    {
+        if (!FaultLatched &&
+            BLE_Connected &&
+            hasReference &&
+            referenceCheckTime - lastReferenceTime <= REFERENCE_TIMEOUT_MS &&
+            Motor_Feedback_Fresh())
         {
             Start_Controller();
         }
-    }
 
-
-    // CHECK FOR LOST REFERENCE STREAM
-
-    if (Mode == TRAJECTORY_MODE && ControllerRunning)
-    {
-        if (!hasReference ||
-            millis() - lastReferenceTime > REFERENCE_TIMEOUT_MS)
+        if (!ControllerRunning)
         {
-            Serial.println("Reference stream lost!");
-
-            Stop_Controller();
-
-            portENTER_CRITICAL(&ReferenceMux);
-
-            Has_Reference = false;
-
-            portEXIT_CRITICAL(&ReferenceMux);
-
             return;
         }
     }
 
+    // CHECK REFERENCE STREAM TIMEOUT
 
-    // WAIT UNTIL CONTROLLER IS ENABLED
-
-    if (!Go || !ControllerRunning)
+    if (!hasReference ||
+        referenceCheckTime - lastReferenceTime > REFERENCE_TIMEOUT_MS)
     {
-        return;
-    }
+        Controller_Fault("REFERENCE STREAM LOST");
 
-
-    // CHECK PENDING TIMER EVENTS
-
-    uint32_t pendingTicks;
-
-    noInterrupts();
-
-    pendingTicks = Timer_Ticks;
-
-    Timer_Ticks = 0;
-
-    interrupts();
-
-
-    if (pendingTicks == 0)
-    {
-        return;
-    }
-
-
-    // CHECK FOR CONTROL LOOP OVERRUN
-
-    if (pendingTicks > 1)
-    {
-        Serial.println("Control loop overrun!");
-
-        Stop_Controller();
+        Clear_Reference();
 
         return;
     }
 
+    // CHECK MOTOR SAFETY
 
-    // READ ACTUAL ELBOW ANGLE
+    Check_Motor_Safety();
 
-    Encoder_elbow_angle = Read_Encoder();
-
-    if (!isfinite(Encoder_elbow_angle))
+    if (!ControllerRunning)
     {
-        Serial.println("Invalid encoder reading!");
-
-        Stop_Controller();
-
         return;
     }
 
+    // WAIT FOR FIXED CONTROL PERIOD
 
-    // CHECK ELBOW JOINT LIMITS
+    uint32_t currentTimeUs = micros();
 
-    if (Encoder_elbow_angle < MIN_ELBOW_ANGLE ||
-        Encoder_elbow_angle > MAX_ELBOW_ANGLE)
+    if ((int32_t)(currentTimeUs - NextControlTimeUs) < 0)
     {
-        Serial.println("Elbow angle limit exceeded!");
-
-        Stop_Controller();
-
         return;
     }
 
+    uint32_t lateness =
+        currentTimeUs - NextControlTimeUs;
 
-    // SELECT REFERENCE INPUT
-
-    if (Mode == STEP_MODE)
+    if (lateness >= PERIOD_US)
     {
-        Reference_Angle = Reference_Input;
+        Controller_Fault("CONTROL LOOP OVERRUN");
+        return;
     }
 
-    else
+    NextControlTimeUs += PERIOD_US;
+
+    // UPDATE ENCODER
+
+    Encoder_Angle = Read_Encoder();
+
+    if (!isfinite(Encoder_Angle))
     {
-        Reference_Angle = reference;
+        Controller_Fault("INVALID ENCODER READING");
+        return;
     }
 
+    // UPDATE REFERENCE
 
-    // RUN PID CONTROLLER
+    Reference_Angle = reference;
+
+    // RUN PID
 
     CLStep();
 
-
     // SEND MOTOR COMMAND
 
-    // Move_Motor(Motor_Duty);
-
+    Set_Motor_Duty(-Motor_Duty);
 
     // UPDATE ELAPSED TIME
 
-    Cnt++;
+    ElapsedTime = ControlCount * Ts;
 
-    t = Cnt * Ts;
+    // LOG CONTROLLER DATA
 
-
-    // STOP AFTER SPECIFIED DURATION IN STEP MODE
-
-    if (Mode == STEP_MODE && t >= Time)
-    {
-        Serial.println("Step response completed.");
-
-        Stop_Controller();
-    }
+    Log_Controller_Data();
 }

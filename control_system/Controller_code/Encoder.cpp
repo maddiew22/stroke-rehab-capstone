@@ -52,7 +52,8 @@ float getSensorAngle() {
     while(angle_deg<=-180.0){
     angle_deg = angle_deg + 360.0;
   }
-  return DIRECTION * angle_deg;
+  float angle_rad = angle_deg * PI / 180.0;
+  return DIRECTION * angle_rad;
 }
 
 bool getStableAngle(float &avg_angle){

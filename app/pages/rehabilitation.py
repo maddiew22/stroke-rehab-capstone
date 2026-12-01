@@ -15,6 +15,7 @@ BT_DEVICE_NAME = "Exoskeleton_ESP32"
 SERVICE_UUID = "12345678-1234-1234-1234-1234567890AB"
 REFERENCE_UUID = "12345678-1234-1234-1234-1234567890AC"
 FEEDBACK_UUID = "12345678-1234-1234-1234-1234567890AD"
+PAUSE_UUID = "12345678-1234-1234-1234-1234567890AE"
 
 BT_SEND_INTERVAL = 0.02
 FEEDBACK_TIMEOUT = 0.5
@@ -42,7 +43,9 @@ def reference_trajectory(t):
         * (2 * math.pi / cycle_time)
         * math.sin(2 * math.pi * t / cycle_time)
     )
+
     return theta_ref, omega_ref
+
 
 def make_arm_shapes(angle_deg, reference=False):
     shapes = []
@@ -160,7 +163,6 @@ def make_arm_shapes(angle_deg, reference=False):
         stroke_cap=ft.StrokeCap.ROUND,
     )
 
-    # Palm: a slightly tapered shape that continues naturally from the wrist.
     shapes.append(cv.Line(
         *point(ARM_LENGTH - 3), *point(ARM_LENGTH + 27),
         paint=hand_outline_paint,
@@ -170,7 +172,6 @@ def make_arm_shapes(angle_deg, reference=False):
         paint=hand_paint,
     ))
 
-    # Four separated fingers, with subtly different lengths.
     finger_specs = [
         (-11, 27, 53),
         (-4, 29, 59),
@@ -203,7 +204,6 @@ def make_arm_shapes(angle_deg, reference=False):
             paint=finger_fill,
         ))
 
-    # Thumb angles away from the palm instead of appearing as another straight finger.
     thumb_outline = ft.Paint(
         color=outline,
         stroke_width=12 if not reference else 14,
@@ -234,7 +234,6 @@ def make_arm_shapes(angle_deg, reference=False):
         *thumb_mid, *thumb_end, paint=thumb_fill
     ))
 
-    # Subtle palm and finger creases.
     crease_paint = ft.Paint(
         color=shading,
         stroke_width=1.5 if not reference else 2,
@@ -246,6 +245,7 @@ def make_arm_shapes(angle_deg, reference=False):
         *point(ARM_LENGTH + 26, 7),
         paint=crease_paint,
     ))
+
     for offset, start in [(-7, 37), (0, 40), (7, 38)]:
         shapes.append(cv.Line(
             *point(ARM_LENGTH + start, offset),
@@ -277,6 +277,8 @@ class RehabilitationPage:
         self.running = False
         self.has_started = False
         self.active = True
+
+        self.reference_paused = True
 
         self.start_time = None
         self.last_bt_send = 0.0
@@ -568,6 +570,8 @@ class RehabilitationPage:
             self.rehabilitation_loop()
         )
 
+    # BLE FEEDBACK
+
     def feedback_handler(self, sender, data):
 
         if len(data) != 4:
@@ -584,9 +588,8 @@ class RehabilitationPage:
 
             angle_deg = math.degrees(angle_rad)
 
-            if MIN_ANGLE <= angle_deg <= MAX_ANGLE:
-                self.feedback["angle"] = angle_deg
-                self.feedback["last_update"] = time.monotonic()
+            self.feedback["angle"] = angle_deg
+            self.feedback["last_update"] = time.monotonic()
 
         except (struct.error, ValueError) as exc:
             print(f"Feedback decoding error: {exc}")
@@ -594,7 +597,7 @@ class RehabilitationPage:
     async def send_reference_angle(self, theta_ref):
 
         if self.client is None or not self.client.is_connected:
-            return
+            return False
 
         theta_ref_rad = math.radians(
             max(MIN_ANGLE, min(MAX_ANGLE, theta_ref))
@@ -609,8 +612,42 @@ class RehabilitationPage:
                 response=True,
             )
 
+            return True
+
         except Exception as exc:
             print(f"Bluetooth transmission error: {exc}")
+            return False
+
+    async def send_pause_command(self, paused):
+
+        if self.client is None or not self.client.is_connected:
+            print("Cannot send pause command: BLE disconnected.")
+            return False
+
+        command = b"1" if paused else b"0"
+
+        try:
+            await self.client.write_gatt_char(
+                PAUSE_UUID,
+                command,
+                response=True,
+            )
+
+            self.reference_paused = paused
+
+            print(
+                "Reference paused."
+                if paused
+                else "Reference resumed."
+            )
+
+            return True
+
+        except Exception as exc:
+            print(f"BLE pause command failed: {exc}")
+            return False
+
+    # BLE CONNECTION
 
     async def connect_ble(self, e=None):
 
@@ -666,9 +703,23 @@ class RehabilitationPage:
 
         self.page.update()
 
+    # START / PAUSE / RESUME CONTROLS
     async def toggle_rehabilitation(self, e=None):
 
+        if self.countdown_active:
+            return
+
         if self.running:
+
+            # Tell Arduino to stop before reference updates stop.
+            pause_sent = await self.send_pause_command(True)
+
+            if not pause_sent:
+                self.run_status.value = (
+                    "Pause command failed - check Bluetooth"
+                )
+                self.run_status.color = "#C0392B"
+                self.page.update()
 
             self.elapsed_before_pause += (
                 time.monotonic() - self.start_time
@@ -677,7 +728,7 @@ class RehabilitationPage:
             self.running = False
             self.start_time = None
 
-            self.start_pause_label.value = "START"
+            self.start_pause_label.value = "RESUME"
             self.start_pause_button.icon = ft.Icons.PLAY_ARROW
 
             self.countdown_overlay.visible = False
@@ -687,7 +738,50 @@ class RehabilitationPage:
 
             self.page.update()
 
-        elif not self.countdown_active:
+        elif self.has_started:
+
+            # This is a resume, not a new session.
+            if self.client is None or not self.client.is_connected:
+                self.run_status.value = (
+                    "Connect Bluetooth before resuming"
+                )
+                self.run_status.color = "#C0392B"
+                self.page.update()
+                return
+
+            resume_sent = await self.send_pause_command(False)
+
+            if not resume_sent:
+                self.run_status.value = (
+                    "Resume command failed - check Bluetooth"
+                )
+                self.run_status.color = "#C0392B"
+                self.page.update()
+                return
+
+            self.last_bt_send = 0.0
+
+            self.start_time = time.monotonic()
+            self.running = True
+
+            self.start_pause_label.value = "PAUSE"
+            self.start_pause_button.icon = ft.Icons.PAUSE
+
+            self.run_status.value = "Rehabilitation running"
+            self.run_status.color = "#218C55"
+
+            self.page.update()
+
+        else:
+
+            # New session: require BLE before starting countdown.
+            if self.client is None or not self.client.is_connected:
+                self.run_status.value = (
+                    "Connect Bluetooth before starting"
+                )
+                self.run_status.color = "#C0392B"
+                self.page.update()
+                return
 
             self.countdown_active = True
             self.countdown_end = time.monotonic() + 5
@@ -702,6 +796,8 @@ class RehabilitationPage:
             self.run_status.color = "#1E5AA8"
 
             self.page.update()
+
+    # NAVIGATION
 
     async def return_home(self, e=None):
 
@@ -729,6 +825,10 @@ class RehabilitationPage:
 
             try:
                 if self.client.is_connected:
+
+                    # Stop controller before disconnecting BLE.
+                    await self.send_pause_command(True)
+
                     await self.client.stop_notify(FEEDBACK_UUID)
                     await self.client.disconnect()
 
@@ -737,11 +837,15 @@ class RehabilitationPage:
 
             self.client = None
 
+    # MAIN REHABILITATION LOOP
+
     async def rehabilitation_loop(self):
 
         while self.active:
 
             now = time.monotonic()
+
+            # INITIAL COUNTDOWN
 
             if self.countdown_active:
 
@@ -754,35 +858,68 @@ class RehabilitationPage:
                     self.countdown_number.value = str(remaining)
 
                 else:
-                    self.countdown_active = False
-                    self.running = True
-                    self.has_started = True
+                    # Tell Arduino to enter the unpaused state
+                    # before reference updates begin.
+                    resume_sent = await self.send_pause_command(False)
 
-                    self.start_time = now
+                    if resume_sent:
 
-                    self.countdown_overlay.visible = False
+                        self.countdown_active = False
+                        self.running = True
+                        self.has_started = True
 
-                    self.start_pause_button.disabled = False
-                    self.start_pause_label.value = "PAUSE"
-                    self.start_pause_button.icon = ft.Icons.PAUSE
+                        self.start_time = time.monotonic()
+                        self.elapsed_before_pause = 0.0
 
-                    self.run_status.value = (
-                        "Rehabilitation running"
-                    )
-                    self.run_status.color = "#218C55"
+                        self.last_bt_send = 0.0
+
+                        self.countdown_overlay.visible = False
+
+                        self.start_pause_button.disabled = False
+                        self.start_pause_label.value = "PAUSE"
+                        self.start_pause_button.icon = ft.Icons.PAUSE
+
+                        self.run_status.value = (
+                            "Rehabilitation running"
+                        )
+                        self.run_status.color = "#218C55"
+
+                    else:
+                        self.countdown_active = False
+                        self.running = False
+                        self.has_started = False
+
+                        self.countdown_overlay.visible = False
+
+                        self.start_pause_button.disabled = False
+                        self.start_pause_label.value = "START"
+                        self.start_pause_button.icon = ft.Icons.PLAY_ARROW
+
+                        self.run_status.value = (
+                            "Could not start - check Bluetooth"
+                        )
+                        self.run_status.color = "#C0392B"
+
+            # UPDATE TRAJECTORY
 
             if self.running and self.start_time is not None:
+
                 elapsed = (
                     self.elapsed_before_pause
                     + (now - self.start_time)
                 )
 
                 if elapsed >= config.SESSION_DURATION:
+
+                    # Pause Arduino before ending the session.
+                    await self.send_pause_command(True)
+
                     self.running = False
                     self.start_time = None
 
                     self.elapsed_before_pause = 0.0
                     self.has_started = False
+                    self.reference_paused = True
 
                     self.start_pause_label.value = "START"
                     self.start_pause_button.icon = ft.Icons.PLAY_ARROW
@@ -796,15 +933,22 @@ class RehabilitationPage:
                 else:
                     self.theta_ref, _ = reference_trajectory(elapsed)
 
+            # SEND REFERENCE ANGLE
+
             if (
                 self.client is not None
                 and self.client.is_connected
                 and self.has_started
+                and self.running
+                and not self.reference_paused
                 and now - self.last_bt_send >= BT_SEND_INTERVAL
             ):
 
                 await self.send_reference_angle(self.theta_ref)
-                self.last_bt_send = now
+
+                self.last_bt_send = time.monotonic()
+
+            # READ ENCODER FEEDBACK
 
             actual = self.feedback["angle"]
             last_update = self.feedback["last_update"]
@@ -825,6 +969,8 @@ class RehabilitationPage:
                 self.latest_error = None
                 tracking = False
 
+            # UPDATE DISPLAY VALUES
+
             self.reference_value.value = (
                 f"{self.theta_ref:.1f}°"
             )
@@ -841,12 +987,20 @@ class RehabilitationPage:
             )
 
             if reference_changed or patient_changed:
-                patient_angle = actual if feedback_valid else self.last_patient_drawn
+
+                patient_angle = (
+                    actual
+                    if feedback_valid
+                    else self.last_patient_drawn
+                )
+
                 self.overlay_canvas.shapes = (
                     make_arm_shapes(self.theta_ref, reference=True)
                     + make_arm_shapes(patient_angle)
                 )
+
                 self.last_reference_drawn = self.theta_ref
+
                 if feedback_valid:
                     self.last_patient_drawn = actual
 
